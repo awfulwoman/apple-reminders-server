@@ -41,6 +41,37 @@ TCC permission is granted per logged-in user in a GUI session; a root-owned syst
 daemon never sees the prompt. In production this is installed by the infra role
 `system-apple-reminders-server` instead of the script above.
 
+### Why the interpreter is code-signed (permission stability)
+
+macOS TCC grants Reminders access to a **code identity**. An unsigned or
+ad-hoc-signed Python interpreter is identified only by its `cdhash`, which changes
+on every `uv sync`, venv rebuild, or Python patch bump — so the grant silently
+reverts to *denied*, and a headless LaunchAgent can never re-prompt. That was the
+cause of the "permission randomly drops" failures.
+
+The fix, and why this stays on EventKit rather than AppleScript:
+
+- **`install_service.sh` no longer launches via `uv run`.** `uv run` re-resolves
+  the venv and can swap the interpreter at launch. The plist now execs the venv
+  interpreter directly (`.venv/bin/python3 -m apple_reminders_server.main`).
+- **The interpreter is signed with a stable identity.**
+  `scripts/setup_signing_cert.sh` creates a long-lived self-signed code-signing
+  cert once (in the login keychain of the user the agent runs as);
+  `scripts/sign_runtime.sh` signs the interpreter with a fixed identifier
+  (`com.awfulwoman.apple-reminders-server`). TCC then matches on the Designated
+  Requirement (identifier + cert) instead of the cdhash, so the grant **survives
+  rebuilds and upgrades**. Re-run `sign_runtime.sh` after any manual rebuild; the
+  infra role runs it on every deploy.
+- **`.python-version` is pinned to an exact patch** so uv stops auto-swapping the
+  interpreter underneath the grant.
+- Switching to AppleScript would *not* have fixed this — it moves the grant to
+  TCC's Automation category but keeps the same unstable Python client identity,
+  and AppleScript's Reminders dictionary has no location/geofence support, which
+  this server relies on (`location` field, proximity alarms).
+
+You still approve Reminders access **once** at first launch
+(System Settings › Privacy & Security › Reminders). After that it persists.
+
 ## API
 
 All endpoints require `Authorization: Bearer <token>` (one of
