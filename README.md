@@ -43,15 +43,16 @@ logged into a GUI session — a headless box can never hold the grant.
 
 macOS TCC grants Reminders access to a **code identity**. An unsigned or
 ad-hoc-signed Python interpreter is identified only by its `cdhash`, which changes
-on every `uv sync`, venv rebuild, or Python patch bump — so the grant silently
-reverts to *denied*, and a headless LaunchAgent can never re-prompt. That was the
-cause of the "permission randomly drops" failures.
+on every `uv sync`, venv rebuild, or Python patch bump — so an interpreter signed
+that way would have its grant silently revert to *denied* on the next rebuild, and
+a headless LaunchAgent can never re-prompt to recover it.
 
-The fix, and why this stays on EventKit rather than AppleScript:
+To keep the grant stable across rebuilds:
 
-- **`install_service.sh` no longer launches via `uv run`.** `uv run` re-resolves
-  the venv and can swap the interpreter at launch. The plist now execs the venv
-  interpreter directly (`.venv/bin/python3 -m apple_reminders_server.main`).
+- **The LaunchAgent execs the venv interpreter directly**
+  (`.venv/bin/python3 -m apple_reminders_server.main`), not via `uv run` — `uv run`
+  re-resolves the venv and can swap the interpreter out from under it, changing
+  its identity.
 - **The interpreter is signed with a stable identity.**
   `scripts/setup_signing_cert.sh` creates a long-lived self-signed code-signing
   cert once (in the login keychain of the user the agent runs as);
@@ -59,11 +60,11 @@ The fix, and why this stays on EventKit rather than AppleScript:
   (`com.awfulwoman.apple-reminders-server`). TCC then matches on the Designated
   Requirement (identifier + cert) instead of the cdhash, so the grant **survives
   rebuilds and upgrades**. Re-run `sign_runtime.sh` after any manual rebuild.
-- **`.python-version` is pinned to an exact patch** so uv stops auto-swapping the
+- **`.python-version` is pinned to an exact patch** so uv doesn't swap the
   interpreter underneath the grant.
-- Switching to AppleScript would *not* have fixed this — it moves the grant to
-  TCC's Automation category but keeps the same unstable Python client identity,
-  and AppleScript's Reminders dictionary has no location/geofence support, which
+- This is also why the server stays on EventKit rather than AppleScript:
+  AppleScript's Automation permission would face the same unstable-client-identity
+  problem, and its Reminders dictionary has no location/geofence support, which
   this server relies on (`location` field, proximity alarms).
 
 You still approve Reminders access **once** at first launch
