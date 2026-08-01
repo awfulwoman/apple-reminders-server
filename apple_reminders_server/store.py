@@ -1,13 +1,13 @@
 """Reminders store backed by real EventKit content plus the `sidecar` bookkeeping
-table. Public interface intentionally mirrors gateway's own `reminders/store.py`
-(get/list_reminders/upsert/soft_delete/gc_tombstones/now_utc/now_after/new_id/Stale)
-since gateway's store becomes a thin HTTP client over this service's REST API.
+table. Public interface (get/list_reminders/upsert/soft_delete/gc_tombstones/
+now_utc/now_after/new_id/Stale) is designed so a caller can treat this as a thin
+HTTP client over a REST API, without needing its own EventKit access.
 
 Reminders created outside this service — Siri, the Reminders widget, another
 device — are "adopted" on first sight: the first list/get call that observes an
 EKReminder with no sidecar row mints one. That's what makes native edits show up
-through Gateway too, unlike the old Radicale backend which only ever saw writes
-that went through Gateway.
+through this API too, unlike a naive backend that only ever saw writes that went
+through it.
 """
 from __future__ import annotations
 import uuid
@@ -41,8 +41,10 @@ def now_utc() -> str:
 
 
 def now_after(previous: str) -> str:
-    """A timestamp strictly after `previous` — see gateway's identical helper for why
-    this (not bare now_utc()) is required to avoid spurious LWW rejections."""
+    """A timestamp strictly after `previous`: needed (instead of bare now_utc())
+    because two edits within the same wall-clock second would otherwise collide,
+    and the second (legitimately later) one would be spuriously rejected by
+    upsert's LWW guard, which correctly treats an equal updated_at as stale."""
     now = now_utc()
     if now > previous:
         return now

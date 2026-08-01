@@ -1,11 +1,9 @@
 # apple-reminders-server
 
 A small authorised REST API in front of the real macOS Reminders app (via
-`EventKit`), so [`gateway`](https://github.com/awfulwoman/gateway)'s reminders can be
-backed by the Reminders app the user actually uses — on any device, via Siri, the
-widget, or the Reminders UI — instead of a synthetic CalDAV store nothing else syncs
-with. It replaces Radicale as gateway's reminders backend (Radicale still backs
-Contacts). Runs on **Malcolm** (`apple-macmini-m4-16gb-malcolm`), the always-on Mac.
+`EventKit`), so client applications can read and write the Reminders the user
+actually uses — on any device, via Siri, the widget, or the Reminders UI —
+instead of a synthetic store nothing else syncs with.
 
 ## Why a sidecar database
 
@@ -38,8 +36,8 @@ First run triggers a macOS permission dialog for Reminders access — approve it
 
 Must run as a **LaunchAgent** (`gui/<uid>` domain), not a LaunchDaemon — Reminders'
 TCC permission is granted per logged-in user in a GUI session; a root-owned system
-daemon never sees the prompt. In production this is installed by the infra role
-`system-apple-reminders-server` instead of the script above.
+daemon never sees the prompt. In practice that means running it on a Mac that stays
+logged into a GUI session — a headless box can never hold the grant.
 
 ### Why the interpreter is code-signed (permission stability)
 
@@ -60,8 +58,7 @@ The fix, and why this stays on EventKit rather than AppleScript:
   `scripts/sign_runtime.sh` signs the interpreter with a fixed identifier
   (`com.awfulwoman.apple-reminders-server`). TCC then matches on the Designated
   Requirement (identifier + cert) instead of the cdhash, so the grant **survives
-  rebuilds and upgrades**. Re-run `sign_runtime.sh` after any manual rebuild; the
-  infra role runs it on every deploy.
+  rebuilds and upgrades**. Re-run `sign_runtime.sh` after any manual rebuild.
 - **`.python-version` is pinned to an exact patch** so uv stops auto-swapping the
   interpreter underneath the grant.
 - Switching to AppleScript would *not* have fixed this — it moves the grant to
@@ -85,10 +82,9 @@ All endpoints require `Authorization: Bearer <token>` (one of
 | DELETE | `/reminders/{id}` | Soft delete (tombstone) |
 | POST | `/admin/gc_tombstones` | Prune tombstones older than `older_than_days` (default 30) |
 
-The reminder dict shape and LWW/tombstone semantics match gateway's own
-`/v1/reminders` — see `gateway/gateway/reminders/store.py`'s docstring and
-`gateway/docs/superpowers/specs/2026-07-19-radicale-contacts-reminders-design.md` for
-the original design this backend swap builds on.
+`GET /reminders` responses include a `server_time`; pass it back as `since` on a
+later call to fetch only what changed (including tombstones) — cheap incremental
+sync for offline-capable clients.
 
 ## Testing
 

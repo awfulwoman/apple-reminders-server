@@ -1,10 +1,10 @@
-"""Local bookkeeping EventKit can't hold itself: the mapping from Gateway's
+"""Local bookkeeping EventKit can't hold itself: the mapping from a caller's
 client-chosen `id` to EventKit's system-assigned `calendarItemIdentifier`, the
 app-authoritative `updated_at` used for LWW (EventKit's lastModifiedDate is
 system-set, not caller-set), and tombstones (EventKit has no CalDAV-style
 `STATUS:CANCELLED` — a removed reminder is just gone, so `content_json` caches
-the last-known dict to still answer `deleted:true` sync entries with real content,
-mirroring how the Radicale backend kept a full VTODO body on its tombstones)."""
+the last-known dict to still answer `deleted:true` sync entries with real
+content)."""
 from __future__ import annotations
 import json
 import os
