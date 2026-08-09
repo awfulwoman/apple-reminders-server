@@ -12,7 +12,7 @@ through it.
 from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta, timezone
-from Foundation import NSDateComponents, NSDateComponentUndefined
+from Foundation import NSDateComponents, NSDateComponentUndefined, NSTimeZone
 from apple_reminders_server import eventkit_client as ek
 from apple_reminders_server.config import Config
 from apple_reminders_server.sidecar import Sidecar
@@ -20,6 +20,12 @@ from apple_reminders_server.sidecar import Sidecar
 _config: Config | None = None
 _store = None
 _sidecar: Sidecar | None = None
+
+# Bookkeeping timestamps (updated_at/created_at/completed_at/`since` cursors) use
+# microsecond precision — not the `due` field's whole-second format below — so
+# that writes landing in the same wall-clock second still get distinct,
+# correctly-ordered values instead of colliding on a `since` sync.
+_TS_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 
 
 class Stale(Exception):
@@ -37,30 +43,38 @@ def init(config: Config) -> None:
 
 
 def now_utc() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime(_TS_FORMAT)
 
 
 def now_after(previous: str) -> str:
     """A timestamp strictly after `previous`: needed (instead of bare now_utc())
-    because two edits within the same wall-clock second would otherwise collide,
-    and the second (legitimately later) one would be spuriously rejected by
-    upsert's LWW guard, which correctly treats an equal updated_at as stale."""
+    because two edits within the same wall-clock microsecond would otherwise
+    collide, and the second (legitimately later) one would be spuriously
+    rejected by upsert's LWW guard, which correctly treats an equal updated_at
+    as stale."""
     now = now_utc()
     if now > previous:
         return now
-    dt = datetime.strptime(previous, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    return (dt + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    dt = datetime.strptime(previous, _TS_FORMAT).replace(tzinfo=timezone.utc)
+    return (dt + timedelta(microseconds=1)).strftime(_TS_FORMAT)
 
 
 def new_id() -> str:
     return str(uuid.uuid4())
 
 
+def validate_timestamp(value: str) -> None:
+    try:
+        datetime.strptime(value, _TS_FORMAT)
+    except (TypeError, ValueError):
+        raise ValueError(f"invalid timestamp {value!r}; expected YYYY-MM-DDTHH:MM:SS.ffffffZ")
+
+
 def _nsdate_to_iso(nsdate) -> str | None:
     if nsdate is None:
         return None
     ts = nsdate.timeIntervalSince1970()
-    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime(_TS_FORMAT)
 
 
 def _due_to_components(due: str) -> NSDateComponents:
@@ -78,6 +92,10 @@ def _due_to_components(due: str) -> NSDateComponents:
         comps.setHour_(dt.hour)
         comps.setMinute_(dt.minute)
         comps.setSecond_(dt.second)
+        # `due` carries a `Z` suffix (UTC); anchor the components to UTC
+        # explicitly, since EventKit otherwise reads bare date components as
+        # local time and the due date drifts with the server's timezone.
+        comps.setTimeZone_(NSTimeZone.timeZoneForSecondsFromGMT_(0))
     return comps
 
 
@@ -118,7 +136,10 @@ def _apply_location(reminder, loc: dict | None) -> None:
             reminder.removeAlarm_(alarm)
     if loc is None:
         return
-    structured = ek.make_structured_location(loc.get("name") or "", loc["lat"], loc["lon"], loc.get("radius_m", 150))
+    # `or 150` (not `.get(..., 150)`) so an explicit `radius_m: null` — not just
+    # an absent key — falls back to the default; a null/zero geofence radius
+    # wouldn't reliably trigger anyway.
+    structured = ek.make_structured_location(loc.get("name") or "", loc["lat"], loc["lon"], loc.get("radius_m") or 150)
     proximity = ek.PROXIMITY_ENTER if loc.get("trigger", "arrive") == "arrive" else ek.PROXIMITY_LEAVE
     reminder.addAlarm_(ek.make_alarm(structured, proximity))
 
@@ -151,12 +172,25 @@ def _adopt(reminder) -> dict:
     return d
 
 
+def _content_changed(previous: dict, current: dict) -> bool:
+    keys = (set(previous) | set(current)) - {"updated_at"}
+    return any(previous.get(k) != current.get(k) for k in keys)
+
+
 def _observe(reminder, row: dict) -> dict:
-    """A live EKReminder with a known sidecar row — refresh the cached content,
-    keeping the sidecar's app-authoritative updated_at (not EventKit's own clock)."""
-    d = _reminder_to_dict(reminder, row["id"], row["updated_at"])
-    _sidecar.put(row["id"], row["ek_identifier"], row["updated_at"], deleted=False, content=d)
-    return d
+    """A live EKReminder with a known sidecar row — refresh the cached content.
+    If it differs from what we last cached (edited in Reminders.app/Siri,
+    outside this API), bump updated_at so an incremental `since` sync picks up
+    the change; otherwise keep the existing updated_at, or every poll would
+    return every reminder regardless of `since`."""
+    updated_at = row["updated_at"]
+    candidate = _reminder_to_dict(reminder, row["id"], updated_at)
+    previous_content = row.get("content")
+    if previous_content is not None and _content_changed(previous_content, candidate):
+        updated_at = now_after(updated_at)
+        candidate = _reminder_to_dict(reminder, row["id"], updated_at)
+    _sidecar.put(row["id"], row["ek_identifier"], updated_at, deleted=False, content=candidate)
+    return candidate
 
 
 def _tombstone_dict(row: dict) -> dict:
@@ -217,6 +251,12 @@ def list_reminders(since: str | None = None, include_deleted: bool = True, list_
 def upsert(reminder: dict) -> dict:
     if not (reminder.get("title") or "").strip():
         raise ValueError("title is required and must be non-empty")
+    if not reminder.get("updated_at"):
+        raise ValueError("updated_at is required")
+    validate_timestamp(reminder["updated_at"])
+    priority = reminder.get("priority") or 0
+    if not (0 <= priority <= 9):
+        raise ValueError("priority must be between 0 and 9")
     loc = reminder.get("location")
     if loc is not None and (loc.get("lat") is None or loc.get("lon") is None):
         raise ValueError("location requires lat and lon")
@@ -269,7 +309,7 @@ def soft_delete(id: str, updated_at: str | None = None) -> dict:
 
 
 def gc_tombstones(older_than_days: int = 30) -> int:
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=older_than_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=older_than_days)).strftime(_TS_FORMAT)
     old = _sidecar.tombstones_older_than(cutoff)
     for row in old:
         _sidecar.delete_row(row["id"])

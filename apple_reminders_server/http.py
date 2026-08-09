@@ -21,8 +21,11 @@ def _authorized(request: Request) -> bool:
     header = request.headers.get("authorization", "")
     if not header.startswith("Bearer "):
         return False
-    token = header[len("Bearer "):]
-    return any(hmac.compare_digest(token, t) for t in _config.bearer_tokens)
+    # Starlette decodes header bytes as latin-1 (datastructures.py), so encode
+    # back the same way to get the original bytes rather than raising on
+    # non-ASCII input.
+    token = header[len("Bearer "):].encode("latin-1")
+    return any(hmac.compare_digest(token, t.encode("latin-1", errors="ignore")) for t in _config.bearer_tokens)
 
 
 def _err(status: int, code: str, message: str) -> JSONResponse:
@@ -40,6 +43,11 @@ async def get_reminders(request: Request) -> JSONResponse:
     if not _authorized(request):
         return _err(401, "unauthorized", "missing or invalid bearer token")
     since = request.query_params.get("since") or None
+    if since is not None:
+        try:
+            store.validate_timestamp(since)
+        except ValueError as e:
+            return _err(400, "validation_error", str(e))
     list_name = request.query_params.get("list") or None
     server_time = store.now_utc()
     reminders = store.list_reminders(since=since, include_deleted=True, list_name=list_name)
@@ -94,8 +102,17 @@ async def delete_reminder(request: Request) -> JSONResponse:
 async def gc_tombstones(request: Request) -> JSONResponse:
     if not _authorized(request):
         return _err(401, "unauthorized", "missing or invalid bearer token")
-    body, _ = await _json_body(request) if await request.body() else ({}, None)
-    older_than_days = int(body.get("older_than_days", 30))
+    body: dict = {}
+    if await request.body():
+        body, error = await _json_body(request)
+        if error:
+            return error
+    try:
+        older_than_days = int(body.get("older_than_days", 30))
+    except (TypeError, ValueError):
+        return _err(400, "validation_error", "older_than_days must be an integer")
+    if older_than_days < 0:
+        return _err(400, "validation_error", "older_than_days must not be negative")
     removed = store.gc_tombstones(older_than_days=older_than_days)
     return JSONResponse({"removed": removed})
 

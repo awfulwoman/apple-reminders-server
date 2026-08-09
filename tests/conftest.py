@@ -111,7 +111,15 @@ class FakeReminder:
         return self._completed
 
     def setCompleted_(self, v):
+        # Mirrors real EKReminder: completing sets completionDate (if not
+        # already set), un-completing clears it — it isn't caller-managed.
         self._completed = v
+        if v:
+            if self._completion_date is None:
+                from Foundation import NSDate
+                self._completion_date = NSDate.date()
+        else:
+            self._completion_date = None
 
     def completionDate(self):
         return self._completion_date
