@@ -60,6 +60,17 @@ To keep the grant stable across rebuilds:
   (`com.awfulwoman.apple-reminders-server`). TCC then matches on the Designated
   Requirement (identifier + cert) instead of the cdhash, so the grant **survives
   rebuilds and upgrades**. Re-run `sign_runtime.sh` after any manual rebuild.
+- **The identity is SHARED with `apple-calendar-server` and
+  `apple-contacts-server`.** All three pin the same `.python-version`, so uv
+  hard-links them to one CPython file on disk, and `codesign --force` replaces
+  the whole signature — if each service signed with its own identifier the last
+  deploy would win and break the other two grants (noticed only on their next
+  restart). So all three sign that one file with **this** identity
+  (`com.awfulwoman.apple-reminders-server`); the Reminders, Calendars and
+  Contacts TCC grants are all pinned to it. This repo's role owns provisioning +
+  trusting the cert (it deploys first); the other two only re-sign. Override
+  `SIGNING_IDENTITY_CN` / `SIGNING_BUNDLE_ID` only for a deliberate migration
+  (`tccutil reset` all three services, then re-approve).
 - **`.python-version` is pinned to an exact patch** so uv doesn't swap the
   interpreter underneath the grant.
 - This is also why the server stays on EventKit rather than AppleScript:
